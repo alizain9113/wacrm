@@ -33,10 +33,11 @@
     "**/*.mts"
   ],
   "exclude": [
-  "node_modules",
-  "mcp-server",
-  "**/*.test.ts",
-  "**/*.test.tsx",
-  "**/*.spec.ts",
-  "**/*.spec.tsx"
-]
+    "node_modules",
+    "mcp-server",
+    "**/*.test.ts",
+    "**/*.test.tsx",
+    "**/*.spec.ts",
+    "**/*.spec.tsx"
+  ]
+}
