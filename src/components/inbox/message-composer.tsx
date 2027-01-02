@@ -711,19 +711,30 @@ export function MessageComposer({
           t={t}
         />
       ) : recording ? (
-        // Hold-to-record bar. Releasing sends; dragging left cancels.
-        <div className="flex items-center gap-3 rounded-xl border border-red-500/30 bg-muted px-4 py-2.5">
+        // Animated hold-to-record bar. Keep the mic control visible while recording.
+        <div className="flex animate-in fade-in slide-in-from-bottom-1 items-center gap-3 rounded-xl border border-red-500/30 bg-muted px-3 py-2.5 transition-all duration-200">
           <span className="flex h-2.5 w-2.5 shrink-0 animate-pulse rounded-full bg-red-500" />
-          <span className="flex-1 text-sm text-foreground">
+          <span className="flex-1 text-sm tabular-nums text-foreground">
             {formatDuration(recordSeconds)} · Release to send
           </span>
-          <span className="text-xs text-muted-foreground">← Slide to cancel</span>
+          <span className="hidden text-xs text-muted-foreground sm:inline">← Slide to cancel</span>
           <button
             type="button"
             onClick={cancelRecording}
-            className="rounded-md px-2 py-1 text-xs text-muted-foreground hover:bg-card hover:text-foreground"
+            aria-label="Cancel voice recording"
+            title="Cancel voice recording"
+            className="rounded-md px-2 py-1 text-xs text-muted-foreground transition-colors hover:bg-card hover:text-foreground"
           >
             {t("cancel")}
+          </button>
+          <button
+            type="button"
+            onClick={cancelRecording}
+            aria-label="Recording microphone — click to cancel"
+            title="Recording — click to cancel"
+            className="flex h-9 w-9 shrink-0 items-center justify-center rounded-full bg-red-600 text-white shadow-sm transition-all duration-200 hover:scale-105 hover:bg-red-500 active:scale-95"
+          >
+            <Mic className="h-4 w-4 animate-pulse" />
           </button>
         </div>
       ) : (
