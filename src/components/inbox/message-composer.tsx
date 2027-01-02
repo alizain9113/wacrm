@@ -15,7 +15,6 @@ import {
   Video,
   FileText,
   Mic,
-  Square,
   X,
   Loader2,
   Sparkles,
@@ -198,6 +197,12 @@ export function MessageComposer({
   const recorderRef = useRef<import("opus-recorder").default | null>(null);
   const cancelledRef = useRef(false);
   const timerRef = useRef<ReturnType<typeof setInterval> | null>(null);
+  // Hold-to-record state. Releasing sends; dragging left cancels.
+  const holdActiveRef = useRef(false);
+  const holdStartXRef = useRef<number | null>(null);
+  const holdStartTimeRef = useRef<number | null>(null);
+  const releaseRequestedRef = useRef(false);
+  const autoSendVoiceRef = useRef(false);
 
   // Viewers (read-only role) can browse the inbox but never send.
   // For solo users this is always true — single-owner accounts pass
@@ -253,7 +258,7 @@ export function MessageComposer({
 
   const handleKeyDown = useCallback(
     (e: KeyboardEvent<HTMLTextAreaElement>) => {
-      if (e.key === "Enter" && !e.shiftKey && enterSends) {
+      if (e.key === "Enter" && !e.shiftKey) {
         e.preventDefault();
         handleSend();
       }
@@ -441,28 +446,41 @@ export function MessageComposer({
   // draft. WhatsApp renders Ogg/Opus as a playable voice note.
   const finalizeRecording = useCallback(
     async (bytes: Uint8Array) => {
-      // Uint8Array is a valid BlobPart at runtime; the cast sidesteps the
-      // lib.dom ArrayBufferLike-vs-ArrayBuffer generic mismatch.
       const file = new File([bytes as unknown as BlobPart], `voice-${Date.now()}.ogg`, {
         type: "audio/ogg",
       });
-      if (file.size === 0) return; // cancelled / empty take
+      if (file.size === 0) {
+        autoSendVoiceRef.current = false;
+        return;
+      }
       if (file.size > MEDIA_MAX_BYTES_BY_KIND.audio) {
+        autoSendVoiceRef.current = false;
         toast.error(t("recordingTooLong"));
         return;
       }
       setBusy(true);
       try {
         const { mediaUrl, path } = await uploadAccountMedia(CHAT_MEDIA_BUCKET, file);
-        removeStaged(draftRef.current?.path);
-        setDraft({ kind: "audio", mediaUrl, path, filename: file.name, caption: "" });
+        if (autoSendVoiceRef.current) {
+          onSendMedia({
+            kind: "audio",
+            mediaUrl,
+            path,
+            replyToId: replyTo?.id,
+          });
+          onClearReply?.();
+          autoSendVoiceRef.current = false;
+        } else {
+          setDraft({ kind: "audio", mediaUrl, path, filename: file.name, caption: "" });
+        }
       } catch (err) {
+        autoSendVoiceRef.current = false;
         toast.error(err instanceof Error ? err.message : t("uploadFailed"));
       } finally {
         setBusy(false);
       }
     },
-    [removeStaged, t],
+    [onSendMedia, replyTo?.id, onClearReply, t],
   );
 
   const startRecording = useCallback(async () => {
@@ -489,10 +507,27 @@ export function MessageComposer({
       };
       recorderRef.current = recorder;
       await recorder.start();
+      if (cancelledRef.current) {
+        void recorder.stop().catch(() => {});
+        return;
+      }
       setRecording(true);
       setRecordSeconds(0);
       timerRef.current = setInterval(() => setRecordSeconds((s) => s + 1), 1000);
+      // Handle a release that happens while the microphone is starting.
+      if (releaseRequestedRef.current) {
+        releaseRequestedRef.current = false;
+        if (!autoSendVoiceRef.current) {
+          cancelledRef.current = true;
+        }
+        clearTimer();
+        setRecording(false);
+        void recorder.stop().catch(() => {});
+      }
     } catch {
+      holdActiveRef.current = false;
+      releaseRequestedRef.current = false;
+      autoSendVoiceRef.current = false;
       void recorderRef.current?.stop().catch(() => {});
       recorderRef.current = null;
       toast.error(t("microphoneDenied"));
@@ -500,6 +535,10 @@ export function MessageComposer({
   }, [inputsDisabled, busy, recording, finalizeRecording, t]);
 
   const stopRecording = useCallback(() => {
+    autoSendVoiceRef.current = true;
+    holdActiveRef.current = false;
+    holdStartTimeRef.current = null;
+    releaseRequestedRef.current = false;
     clearTimer();
     setRecording(false);
     void recorderRef.current?.stop().catch(() => {});
@@ -507,10 +546,59 @@ export function MessageComposer({
 
   const cancelRecording = useCallback(() => {
     cancelledRef.current = true;
+    autoSendVoiceRef.current = false;
+    holdActiveRef.current = false;
+    holdStartTimeRef.current = null;
+    releaseRequestedRef.current = false;
     clearTimer();
     setRecording(false);
     void recorderRef.current?.stop().catch(() => {});
   }, [clearTimer]);
+
+  // Release sends the recording; dragging left by 80px cancels it.
+  useEffect(() => {
+    const handlePointerUp = () => {
+      if (!holdActiveRef.current) return;
+      holdActiveRef.current = false;
+      const heldForMs = holdStartTimeRef.current === null
+        ? 0
+        : Date.now() - holdStartTimeRef.current;
+      holdStartTimeRef.current = null;
+      // Ignore accidental taps and very short holds: a voice note must be
+      // held for at least two seconds before release can send it.
+      if (heldForMs < 2000) {
+        if (recording) {
+          cancelRecording();
+        } else {
+          // The microphone may still be starting. Tell startRecording to
+          // stop without encoding or uploading a short accidental tap.
+          autoSendVoiceRef.current = false;
+          releaseRequestedRef.current = true;
+        }
+      } else if (recording) {
+        stopRecording();
+      } else {
+        releaseRequestedRef.current = true;
+      }
+    };
+    const handlePointerMove = (event: PointerEvent) => {
+      const startX = holdStartXRef.current;
+      if (holdActiveRef.current && startX !== null && startX - event.clientX > 80) {
+        cancelRecording();
+      }
+    };
+    const handlePointerCancel = () => {
+      if (holdActiveRef.current) cancelRecording();
+    };
+    window.addEventListener("pointerup", handlePointerUp);
+    window.addEventListener("pointermove", handlePointerMove);
+    window.addEventListener("pointercancel", handlePointerCancel);
+    return () => {
+      window.removeEventListener("pointerup", handlePointerUp);
+      window.removeEventListener("pointermove", handlePointerMove);
+      window.removeEventListener("pointercancel", handlePointerCancel);
+    };
+  }, [recording, stopRecording, cancelRecording]);
 
   // Auto-stop at the cap so a forgotten recording can't blow the
   // upload size limit.
@@ -623,12 +711,13 @@ export function MessageComposer({
           t={t}
         />
       ) : recording ? (
-        // Recording bar — replaces the composer while the mic is live.
-        <div className="flex items-center gap-3 rounded-xl border border-border bg-muted px-4 py-2.5">
+        // Hold-to-record bar. Releasing sends; dragging left cancels.
+        <div className="flex items-center gap-3 rounded-xl border border-red-500/30 bg-muted px-4 py-2.5">
           <span className="flex h-2.5 w-2.5 shrink-0 animate-pulse rounded-full bg-red-500" />
           <span className="flex-1 text-sm text-foreground">
-            {t("recording", { current: formatDuration(recordSeconds), max: formatDuration(MAX_RECORDING_SECONDS) })}
+            {formatDuration(recordSeconds)} · Release to send
           </span>
+          <span className="text-xs text-muted-foreground">← Slide to cancel</span>
           <button
             type="button"
             onClick={cancelRecording}
@@ -636,21 +725,13 @@ export function MessageComposer({
           >
             {t("cancel")}
           </button>
-          <Button
-            size="sm"
-            onClick={stopRecording}
-            className="h-9 w-9 shrink-0 bg-primary p-0 hover:bg-primary/90"
-            title={t("stopAndAttach")}
-          >
-            <Square className="h-4 w-4" />
-          </Button>
         </div>
       ) : (
-        <div className="flex flex-wrap items-end gap-2">
+        <div dir="ltr" className="flex flex-nowrap items-end gap-2">
           {/* Action buttons. On mobile this group wraps to its own row
               below the textarea (basis-full + order-2) so the input gets
               the full width; on sm+ it sits inline before the textarea. */}
-          <div className="order-2 flex basis-full items-end gap-2 sm:order-1 sm:basis-auto">
+          <div className="flex shrink-0 items-end gap-1">
           {/* Attach menu — photo / video / document / voice. */}
           <DropdownMenu>
             <DropdownMenuTrigger
@@ -682,10 +763,6 @@ export function MessageComposer({
               <DropdownMenuItem onClick={() => documentInputRef.current?.click()}>
                 <FileText className="mr-2 h-4 w-4" />
                 {t("document")}
-              </DropdownMenuItem>
-              <DropdownMenuItem onClick={() => void startRecording()}>
-                <Mic className="mr-2 h-4 w-4" />
-                {t("voiceNote")}
               </DropdownMenuItem>
             </DropdownMenuContent>
           </DropdownMenu>
@@ -767,21 +844,36 @@ export function MessageComposer({
             // The placeholder text also surfaces the read-only state.
             title={readOnly ? t("readOnlyTitle") : undefined}
             className={cn(
-              "order-1 min-w-0 flex-1 resize-none rounded-xl border border-border bg-muted px-4 py-2.5 text-sm text-foreground placeholder-muted-foreground outline-none transition-colors focus:border-primary/50 sm:order-2",
+              "min-w-0 flex-1 resize-none rounded-xl border border-border bg-muted px-4 py-2.5 text-sm text-foreground placeholder-muted-foreground outline-none transition-colors focus:border-primary/50",
               (sessionExpired || readOnly) && "cursor-not-allowed opacity-50"
             )}
           />
 
-          <GatedButton
-            size="sm"
-            canAct={!readOnly}
-            gateReason={tGate("reasons.sendMessages")}
-            disabled={!text.trim() || sessionExpired || sending}
-            onClick={handleSend}
-            className="order-1 h-9 w-9 shrink-0 bg-primary p-0 hover:bg-primary/90 disabled:opacity-40 sm:order-3"
+          <div
+            className="shrink-0 touch-none select-none"
+            onPointerDown={(event) => {
+              if (text.trim() || inputsDisabled || busy || sending) return;
+              event.preventDefault();
+              holdActiveRef.current = true;
+              holdStartXRef.current = event.clientX;
+              holdStartTimeRef.current = Date.now();
+              releaseRequestedRef.current = false;
+              autoSendVoiceRef.current = true;
+              void startRecording();
+            }}
           >
-            <Send className="h-4 w-4" />
-          </GatedButton>
+            <GatedButton
+              size="sm"
+              canAct={!readOnly}
+              gateReason={tGate("reasons.sendMessages")}
+              disabled={inputsDisabled || busy || sending}
+              onClick={handleSend}
+              title={text.trim() ? t("send") : "Hold to record a voice message"}
+              className="h-9 w-9 shrink-0 bg-primary p-0 hover:bg-primary/90 disabled:opacity-40"
+            >
+              {text.trim() ? <Send className="h-4 w-4" /> : <Mic className="h-4 w-4" />}
+            </GatedButton>
+          </div>
         </div>
       )}
 
